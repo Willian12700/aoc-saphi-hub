@@ -1,6 +1,6 @@
-ENDEREÇO PARA ABRIR NO NAVEGADOR DA TV DA SALA (E NO CELULAR):
+ENDERECO CURTO PERMANENTE PARA A TV DA SALA (NAVEGADOR):
 
-https://timer-management-immediate-kodak.trycloudflare.com
+https://ktvw.pages.dev
 
-Local (no próprio PC):
-http://localhost:8080
+(Conectado direto no servidor 24h do Moto G60 via Cloudflare!)
+Status: https://ktvw.pages.dev/_hub/status

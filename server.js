@@ -20,6 +20,7 @@ const { handleXtreamApi, findStreamById } = require('./xtream_api');
 const { handlePanelRoutes } = require('./panel_handler');
 const { handleHlsRequest } = require('./hls_remuxer');
 const { handleJarvisTvRoutes } = require('./jarvis_tv_bridge');
+const { renderSaphiPage } = require('./saphi_ui');
 
 const PORT = process.env.PORT || 8080;
 const TWITCH_CLIENT_ID = 'kimne78kx3ncx6brgo4mv6wki5h1ko';
@@ -31,6 +32,30 @@ if (!fs.existsSync(HLS_DIR)) {
 
 let activeFfmpeg = null;
 let currentStreamSource = '';
+let currentStreamQuality = 'hls';
+const SAPHI_FAV_FILE = path.join(__dirname, 'saphi_favorites.json');
+
+function loadSaphiFavorites() {
+  try {
+    if (fs.existsSync(SAPHI_FAV_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(SAPHI_FAV_FILE, 'utf8'));
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+  } catch (_) {}
+  return [
+    { platform: 'kick', login: 'coringa', displayName: 'Coringa' },
+    { platform: 'kick', login: 'paulinholokobr', displayName: 'Paulinho o Loko' },
+    { platform: 'kick', login: 'cerol', displayName: 'Cerol' },
+    { platform: 'kick', login: 'jonvlogs', displayName: 'Jon Vlogs' },
+    { platform: 'kick', login: 'luquEt4', displayName: 'LuquEt4' },
+    { platform: 'twitch', login: 'gaules', displayName: 'Gaules' },
+    { platform: 'twitch', login: 'alanzoka', displayName: 'alanzoka' }
+  ];
+}
+
+function saveSaphiFavorites(list) {
+  try { fs.writeFileSync(SAPHI_FAV_FILE, JSON.stringify(list, null, 2), 'utf8'); } catch (_) {}
+}
 
 function stopActiveFfmpeg() {
   if (activeFfmpeg) {
@@ -59,17 +84,65 @@ function getFfmpegHeadersForUrl(sourceUrl) {
   return 'User-Agent: Mozilla/5.0\r\n';
 }
 
-function startHlsTranscode(sourceUrl) {
+function startHlsTranscode(sourceUrl, quality = 'hls') {
   return new Promise((resolve) => {
     if (!sourceUrl) return resolve(false);
     const m3u8Path = path.join(HLS_DIR, 'index.m3u8');
-    if (activeFfmpeg && currentStreamSource === sourceUrl && fs.existsSync(m3u8Path)) {
+    if (activeFfmpeg && currentStreamSource === sourceUrl && currentStreamQuality === quality && fs.existsSync(m3u8Path)) {
       return resolve(true);
     }
 
     stopActiveFfmpeg();
     cleanHlsDir();
     currentStreamSource = sourceUrl;
+    currentStreamQuality = quality;
+
+    let videoArgs;
+    if (quality === 'copy') {
+      videoArgs = ['-c:v', 'copy', '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '128k'];
+    } else if (quality === 'low') {
+      videoArgs = [
+        '-threads', '4',
+        '-vf', 'scale=854:480',
+        '-r', '25',
+        '-c:v', 'libx264',
+        '-profile:v', 'baseline',
+        '-level', '3.0',
+        '-preset', 'ultrafast',
+        '-tune', 'zerolatency',
+        '-b:v', '950k',
+        '-maxrate', '1150k',
+        '-bufsize', '2200k',
+        '-pix_fmt', 'yuv420p',
+        '-g', '50',
+        '-sc_threshold', '0',
+        '-c:a', 'aac',
+        '-ar', '44100',
+        '-ac', '2',
+        '-b:a', '96k'
+      ];
+    } else {
+      videoArgs = [
+        '-threads', '4',
+        '-vf', 'scale=1280:720',
+        '-r', '30',
+        '-c:v', 'libx264',
+        '-profile:v', 'main',
+        '-level', '3.1',
+        '-preset', 'ultrafast',
+        '-tune', 'zerolatency',
+        '-b:v', '2400k',
+        '-maxrate', '2800k',
+        '-bufsize', '4800k',
+        '-pix_fmt', 'yuv420p',
+        '-g', '60',
+        '-sc_threshold', '0',
+        '-c:a', 'aac',
+        '-ar', '48000',
+        '-ac', '2',
+        '-b:a', '128k'
+      ];
+    }
 
     const args = [
       '-y',
@@ -78,23 +151,7 @@ function startHlsTranscode(sourceUrl) {
       '-reconnect_streamed', '1',
       '-reconnect_delay_max', '5',
       '-i', sourceUrl,
-      '-vf', 'scale=1280:720',
-      '-r', '30',
-      '-c:v', 'libx264',
-      '-profile:v', 'baseline',
-      '-level', '3.1',
-      '-preset', 'ultrafast',
-      '-tune', 'zerolatency',
-      '-b:v', '1800k',
-      '-maxrate', '2000k',
-      '-bufsize', '3600k',
-      '-pix_fmt', 'yuv420p',
-      '-g', '30',
-      '-sc_threshold', '0',
-      '-c:a', 'aac',
-      '-ar', '44100',
-      '-ac', '2',
-      '-b:a', '128k',
+      ...videoArgs,
       '-f', 'hls',
       '-hls_time', '2',
       '-hls_list_size', '6',
@@ -102,7 +159,7 @@ function startHlsTranscode(sourceUrl) {
       m3u8Path
     ];
 
-    console.log('[FFMPEG-HLS] Starting transcode for:', sourceUrl);
+    console.log(`[FFMPEG-HLS:${quality}] Starting for:`, sourceUrl);
     const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
     activeFfmpeg = proc;
 
@@ -114,21 +171,21 @@ function startHlsTranscode(sourceUrl) {
 
     let waited = 0;
     const timer = setInterval(() => {
-      waited += 250;
+      waited += 200;
       if (fs.existsSync(m3u8Path)) {
         try {
-          const stat = fs.statSync(m3u8Path);
-          if (stat.size > 20) {
+          const txt = fs.readFileSync(m3u8Path, 'utf8');
+          if (txt.includes('.ts')) {
             clearInterval(timer);
             return resolve(true);
           }
         } catch (e) {}
       }
-      if (waited >= 6500 || activeFfmpeg !== proc) {
+      if (waited >= 9500 || activeFfmpeg !== proc) {
         clearInterval(timer);
         return resolve(fs.existsSync(m3u8Path));
       }
-    }, 250);
+    }, 200);
   });
 }
 
@@ -219,8 +276,8 @@ async function searchTwitch(qStr) {
   return list;
 }
 
-async function getKickStreams() {
-  const r = await fetchUrl('https://kick.com/stream/featured-livestreams/pt');
+async function getKickStreams(lang = 'pt') {
+  const r = await fetchUrl(`https://kick.com/stream/featured-livestreams/${encodeURIComponent(lang)}`);
   const json = JSON.parse(r.body);
   const data = (json && json.data) || [];
   return data.map(st => ({
@@ -231,8 +288,119 @@ async function getKickStreams() {
     game: (st.categories && st.categories[0] && st.categories[0].name) || 'Kick Live',
     viewers: st.viewer_count || 0,
     thumb: (st.thumbnail && st.thumbnail.src) || '',
-    playbackUrl: (st.channel && st.channel.playback_url) || ''
+    playbackUrl: (st.channel && st.channel.playback_url) || '',
+    isLive: true
   }));
+}
+
+async function searchKick(qStr) {
+  const clean = String(qStr || '').trim();
+  if (!clean) return [];
+  const results = [];
+  const seen = new Set();
+
+  // 1. Direct slug lookup first (instant exact match!)
+  const directSlug = clean.toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9_-]/g, '');
+  if (directSlug) {
+    try {
+      const dr = await fetchUrl(`https://kick.com/api/v2/channels/${encodeURIComponent(directSlug)}`);
+      if (dr.status === 200) {
+        const d = JSON.parse(dr.body);
+        if (d && d.slug) {
+          seen.add(d.slug.toLowerCase());
+          const ls = d.livestream;
+          results.push({
+            platform: 'kick',
+            login: d.slug,
+            displayName: (d.user && d.user.username) || d.slug,
+            title: (ls && ls.session_title) || (ls ? 'Ao vivo na Kick' : 'Canal na Kick (Offline)'),
+            game: (ls && ls.categories && ls.categories[0] && ls.categories[0].name) || (ls ? 'Kick Live' : 'Offline'),
+            viewers: (ls && ls.viewer_count) || 0,
+            thumb: (ls && ls.thumbnail && ls.thumbnail.url) || (d.user && d.user.profile_pic) || '',
+            playbackUrl: d.playback_url || '',
+            isLive: Boolean(ls)
+          });
+        }
+      }
+    } catch (_) {}
+  }
+
+  // 2. Kick live search API
+  try {
+    const r = await fetchUrl(`https://kick.com/api/search?searched_word=${encodeURIComponent(clean)}`);
+    if (r.status === 200) {
+      const json = JSON.parse(r.body);
+      const chans = (json && json.channels) || [];
+      for (const ch of chans) {
+        if (!ch || !ch.slug || seen.has(ch.slug.toLowerCase())) continue;
+        seen.add(ch.slug.toLowerCase());
+        results.push({
+          platform: 'kick',
+          login: ch.slug,
+          displayName: (ch.user && ch.user.username) || ch.slug,
+          title: ch.isLive ? 'AO VIVO AGORA NA KICK' : `${ch.followersCount || 0} seguidores`,
+          game: ch.isLive ? 'Kick Live' : 'Offline',
+          viewers: ch.isLive ? (ch.viewer_count || 1) : 0,
+          thumb: (ch.user && (ch.user.profilePic || ch.user.profile_pic)) || '',
+          playbackUrl: ch.playback_url || '',
+          isLive: Boolean(ch.isLive)
+        });
+      }
+    }
+  } catch (_) {}
+
+  // Sort LIVE channels first!
+  results.sort((a, b) => (b.isLive ? 1 : 0) - (a.isLive ? 1 : 0));
+  return results;
+}
+
+async function getLiveSaphiFavorites(favList) {
+  const enriched = await Promise.all((favList || []).map(async (f) => {
+    if (f.platform === 'kick') {
+      try {
+        const r = await fetchUrl(`https://kick.com/api/v2/channels/${encodeURIComponent(f.login)}`);
+        if (r.status === 200) {
+          const d = JSON.parse(r.body);
+          const ls = d && d.livestream;
+          return {
+            platform: 'kick',
+            login: d.slug || f.login,
+            displayName: (d.user && d.user.username) || f.displayName || f.login,
+            title: (ls && ls.session_title) || 'Offline no momento',
+            game: (ls && ls.categories && ls.categories[0] && ls.categories[0].name) || (ls ? 'Kick Live' : 'Offline'),
+            viewers: (ls && ls.viewer_count) || 0,
+            thumb: (ls && ls.thumbnail && ls.thumbnail.url) || (d.user && d.user.profile_pic) || '',
+            playbackUrl: d.playback_url || '',
+            isLive: Boolean(ls)
+          };
+        }
+      } catch (_) {}
+      return { platform: 'kick', login: f.login, displayName: f.displayName || f.login, title: 'Clique para abrir na Kick', game: 'Kick', viewers: 0, thumb: '', isLive: false };
+    }
+    if (f.platform === 'twitch') {
+      try {
+        const list = await searchTwitch(f.login);
+        const exact = list.find(u => u.login.toLowerCase() === f.login.toLowerCase());
+        if (exact) return { ...exact, isLive: exact.game !== 'Offline' };
+      } catch (_) {}
+      return { platform: 'twitch', login: f.login, displayName: f.displayName || f.login, title: 'Clique para abrir na Twitch', game: 'Twitch', viewers: 0, thumb: '', isLive: false };
+    }
+    return { platform: f.platform || 'direct', login: f.login, displayName: f.displayName || f.login, title: 'Canal Favorito', game: 'Ao Vivo', viewers: 0, thumb: '', isLive: true };
+  }));
+  enriched.sort((a, b) => (b.isLive ? 1 : 0) - (a.isLive ? 1 : 0) || (b.viewers || 0) - (a.viewers || 0));
+  return enriched;
+}
+
+function getVerifiedTvEsportes() {
+  return [
+    { platform: 'direct', login: 'https://cc-gilgbjhgo02wm.akamaized.net/1080p-vtt/index.m3u8', displayName: 'CazéTV 1080p FHD', game: 'Futebol Ao Vivo', title: 'Transmissões esportivas ao vivo em Full HD', viewers: 28000, thumb: 'https://images.pluto.tv/channels/5f32d2db0af67400077f29c4/featuredImage.jpg?fill=blur&fit=fill&fm=jpg&h=360&q=80&w=640', isLive: true },
+    { platform: 'direct', login: 'https://cng-cngt-samsungtvplus-br.otteravision.com/cng/cngt/cngt.m3u8', displayName: 'Canal GOAT HD', game: 'Futebol Ao Vivo', title: 'Futebol nacional e internacional 24h', viewers: 19000, thumb: 'https://images.pluto.tv/channels/66997e8d3a4ad20008e50be9/featuredImage.jpg?fill=blur&fit=fill&fm=jpg&h=360&q=80&w=640', isLive: true },
+    { platform: 'direct', login: 'https://amg00716-globo-amg00716c1-tcl-br-9495.playouts.now.amagi.tv/playlist.m3u8', displayName: 'TV Globo RN / Rede Globo', game: 'TV Aberta HD', title: 'Programação da Rede Globo ao vivo 24h', viewers: 21000, thumb: 'https://img.faz-o-eli.online/globosp.prev.png', isLive: true },
+    { platform: 'direct', login: 'https://video09.logicahost.com.br/sbtmutum/sbtmutum/playlist.m3u8', displayName: 'SBT Ao Vivo HD', game: 'TV Aberta HD', title: 'Programação completa do SBT ao vivo', viewers: 15000, thumb: 'https://img.faz-o-eli.online/sbt.prev.png', isLive: true },
+    { platform: 'direct', login: 'https://d25usgadhphvwi.cloudfront.net/hls/main.m3u8', displayName: 'CNN Brasil 1080p', game: 'Jornalismo 24h', title: 'Notícias ao vivo em Full HD 1080p', viewers: 14000, thumb: 'https://img.faz-o-eli.online/cnnbrasil.prev.png', isLive: true },
+    { platform: 'direct', login: 'https://rnw-rn.otteravision.com/rnw/rn/rnw_rn.m3u8', displayName: 'Record News HD', game: 'Notícias 24h', title: 'Jornalismo e debates ao vivo 24 horas', viewers: 12000, thumb: 'https://img.faz-o-eli.online/record.prev.png', isLive: true },
+    { platform: 'direct', login: 'https://tv01.zas.media:1936/redetvparana/redetvparana/playlist.m3u8', displayName: 'RedeTV! 1080p HD', game: 'TV Aberta HD', title: 'Entretenimento, esportes e jornalismo', viewers: 9500, thumb: 'https://img.faz-o-eli.online/redetv.prev.png', isLive: true }
+  ];
 }
 
 function extractIframeSrc(raw) {
@@ -487,6 +655,9 @@ async function resolveSinglePartidasUrl(srcUrl) {
 }
 
 async function resolveStreamHls(platform, login) {
+  if (platform === 'direct' || String(login).startsWith('http://') || String(login).startsWith('https://')) {
+    return { hlsUrl: login, embedUrl: login };
+  }
   if (platform === 'partidas') {
     let raw = login;
     if (!login.includes('embedtv') && !login.includes('http')) {
@@ -510,7 +681,10 @@ async function resolveStreamHls(platform, login) {
     return { hlsUrl: '', embedUrl: parts[0] || '' };
   }
   if (platform === 'kick') {
-    const r = await fetchUrl(`https://kick.com/api/v1/channels/${encodeURIComponent(login)}`);
+    let r = await fetchUrl(`https://kick.com/api/v2/channels/${encodeURIComponent(login)}`);
+    if (r.status !== 200) {
+      r = await fetchUrl(`https://kick.com/api/v1/channels/${encodeURIComponent(login)}`);
+    }
     const d = JSON.parse(r.body);
     return { hlsUrl: (d && d.playback_url) || '', embedUrl: `https://player.kick.com/${encodeURIComponent(login)}?autoplay=true` };
   }
@@ -1507,10 +1681,30 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (pathname === '/api/saphi-fav') {
+    const action = urlObj.searchParams.get('action') || 'add';
+    const plat = urlObj.searchParams.get('plat') || 'kick';
+    const login = (urlObj.searchParams.get('login') || '').trim();
+    const name = (urlObj.searchParams.get('name') || login).trim();
+    const returnTo = urlObj.searchParams.get('returnTo') || '/?tab=favorites';
+    if (login) {
+      let favs = loadSaphiFavorites();
+      if (action === 'remove') {
+        favs = favs.filter(f => !(f.platform === plat && String(f.login).toLowerCase() === login.toLowerCase()));
+      } else {
+        const exists = favs.some(f => f.platform === plat && String(f.login).toLowerCase() === login.toLowerCase());
+        if (!exists) favs.unshift({ platform: plat, login, displayName: name });
+      }
+      saveSaphiFavorites(favs);
+    }
+    res.writeHead(302, { 'Location': returnTo });
+    return res.end();
+  }
+
   if (pathname === '/' || pathname === '/index.html') {
-    const tab = urlObj.searchParams.get('tab') || 'twitch_pt';
+    const tab = urlObj.searchParams.get('tab') || 'kick_pt';
     const watchLogin = urlObj.searchParams.get('watch');
-    const watchPlat = urlObj.searchParams.get('plat') || 'twitch';
+    const watchPlat = urlObj.searchParams.get('plat') || 'kick';
     const watchName = urlObj.searchParams.get('name') || watchLogin || '';
     const watchMode = urlObj.searchParams.get('mode') || 'hls';
     const q = urlObj.searchParams.get('q') || '';
@@ -1521,56 +1715,38 @@ const server = http.createServer(async (req, res) => {
       currentStreamSource = '';
     }
 
+    const favorites = loadSaphiFavorites();
+    const isMotoG60 = Boolean(process.env.TERMUX_VERSION || (process.env.PREFIX && process.env.PREFIX.includes('com.termux')));
     let channels = [];
-    let sectionTitle = 'TWITCH: TOP BRASIL (AO VIVO)';
+    let sectionTitle = 'KICK BRASIL • LIVES EM ALTA';
 
     try {
       if (tab === 'kick_pt') {
-        sectionTitle = 'KICK: TOP BRASIL (AO VIVO)';
-        channels = await getKickStreams();
-      } else if (tab === 'partidas') {
-        sectionTitle = 'PARTIDAS DE HOJE & CANAIS DE FUTEBOL AO VIVO';
-        channels = await getPartidasStreams();
-      } else if (tab === 'filmes_tv') {
-        sectionTitle = 'FILMES, SÉRIES, DESENHOS & TV FECHADA 24H (AO VIVO)';
-        channels = getFilmesTvStreams();
-      } else if (tab === 'twitch_global') {
-        sectionTitle = 'TWITCH: TOP GLOBAL (AO VIVO)';
-        channels = await getTwitchStreams('');
+        sectionTitle = 'KICK BRASIL • LIVES EM ALTA';
+        channels = await getKickStreams('pt');
+      } else if (tab === 'kick_en') {
+        sectionTitle = 'KICK GLOBAL • TOP STREAMERS';
+        channels = await getKickStreams('en');
+      } else if (tab === 'twitch_pt') {
+        sectionTitle = 'TWITCH BRASIL • AO VIVO';
+        channels = await getTwitchStreams('PT');
+      } else if (tab === 'tv_esportes') {
+        sectionTitle = 'TV ABERTA & ESPORTES • FULL HD';
+        channels = getVerifiedTvEsportes();
       } else if (tab === 'favorites') {
-        sectionTitle = 'MEUS FAVORITOS (TWITCH & KICK)';
-        channels = [
-          { platform: 'twitch', login: 'gaules', displayName: 'Gaules', game: 'Twitch', title: 'Clique em OK para assistir ao vivo', viewers: 0, thumb: '' },
-          { platform: 'twitch', login: 'alanzoka', displayName: 'alanzoka', game: 'Twitch', title: 'Clique em OK para assistir ao vivo', viewers: 0, thumb: '' },
-          { platform: 'twitch', login: 'loud_coringa', displayName: 'loud_coringa', game: 'Twitch', title: 'Clique em OK para assistir ao vivo', viewers: 0, thumb: '' },
-          { platform: 'kick', login: 'coringa', displayName: 'coringa (Kick)', game: 'Kick', title: 'Clique em OK para assistir ao vivo', viewers: 0, thumb: '' },
-          { platform: 'kick', login: 'cerol', displayName: 'cerol (Kick)', game: 'Kick', title: 'Clique em OK para assistir ao vivo', viewers: 0, thumb: '' },
-          { platform: 'kick', login: 'paulinholokobr', displayName: 'paulinholokobr (Kick)', game: 'Kick', title: 'Clique em OK para assistir ao vivo', viewers: 0, thumb: '' }
-        ];
+        sectionTitle = 'MEUS FAVORITOS • STATUS AO VIVO';
+        channels = await getLiveSaphiFavorites(favorites);
       } else if (tab === 'search' && q) {
-        if (watchPlat === 'kick') {
-          const slug = q.toLowerCase().trim().replace(/\s+/g, '-');
-          const resolved = await resolveStreamHls('kick', slug).catch(() => ({ hlsUrl: '', embedUrl: '' }));
-          if (resolved.hlsUrl) {
-            currentStreamSource = resolved.hlsUrl;
-            if (watchMode === 'hls') await startHlsTranscode(resolved.hlsUrl);
-          }
-          const html = renderSsrPage('kick_pt', 'KICK: ' + slug.toUpperCase(), [], {
-            login: slug,
-            platform: 'kick',
-            name: slug,
-            hlsUrl: resolved.hlsUrl,
-            embedUrl: resolved.embedUrl,
-            mode: watchMode
-          }, req.headers.host);
-          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-          return res.end(html);
-        } else {
-          sectionTitle = 'BUSCA NA TWITCH: ' + q.toUpperCase();
+        if (watchPlat === 'twitch') {
+          sectionTitle = 'BUSCA TWITCH: ' + q.toUpperCase();
           channels = await searchTwitch(q);
+        } else {
+          sectionTitle = 'BUSCA NA KICK: ' + q.toUpperCase();
+          channels = await searchKick(q);
         }
       } else {
-        channels = await getTwitchStreams('PT');
+        sectionTitle = 'KICK BRASIL • LIVES EM ALTA';
+        channels = await getKickStreams('pt');
       }
     } catch (e) {
       console.error('SSR Fetch error:', e.message);
@@ -1584,8 +1760,8 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {}
       if (resolved.hlsUrl) {
         currentStreamSource = resolved.hlsUrl;
-        if (watchMode === 'hls') {
-          await startHlsTranscode(resolved.hlsUrl);
+        if (watchMode === 'hls' || watchMode === 'copy' || watchMode === 'low') {
+          await startHlsTranscode(resolved.hlsUrl, watchMode);
         } else {
           stopActiveFfmpeg();
         }
@@ -1600,8 +1776,17 @@ const server = http.createServer(async (req, res) => {
       };
     }
 
-    const html = renderSsrPage(tab, sectionTitle, channels, watchInfo, req.headers.host);
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    const html = renderSaphiPage({
+      tab,
+      sectionTitle,
+      channels,
+      watchInfo,
+      hostHeader: req.headers['x-forwarded-host'] || req.headers.host,
+      favorites,
+      isMotoG60,
+      queryText: q
+    });
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
     return res.end(html);
   }
 

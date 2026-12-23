@@ -1,61 +1,87 @@
 #!/data/data/com.termux/files/usr/bin/bash
 set -e
+export PREFIX="/data/data/com.termux/files/usr"
+export HOME="/data/data/com.termux/files/home"
+export PATH="$PREFIX/bin:$PATH"
+export LD_LIBRARY_PATH="$PREFIX/lib"
+export TERMUX_VERSION="0.118"
 
 echo "============================================================"
-echo "   STREAM HUB PRO v3.0 - INSTALADOR MOTO G60 (TERMUX)"
+echo "   KICK STREAM TV PRO - ATUALIZADOR MOTO G60 + CLOUDFLARE"
 echo "============================================================"
 
-# 1. Instalar dependencias nativas ARM64
-pkg update -y
-pkg install -y nodejs ffmpeg git curl
+# 1. Garantir ffmpeg e cloudflared instalados
+if ! command -v ffmpeg >/dev/null 2>&1; then
+  pkg update -y && pkg install -y ffmpeg
+fi
+if ! command -v cloudflared >/dev/null 2>&1; then
+  pkg install -y cloudflared
+fi
 
-# 2. Clonar ou atualizar o servidor aoc-saphi-hub
+# 2. Clonar ou atualizar aoc-saphi-hub
 APP_DIR="$HOME/aoc-saphi-hub"
 if [ -d "$APP_DIR/.git" ]; then
-  echo "[+] Atualizando repositorio existente..."
-  cd "$APP_DIR" && git pull origin main
+  cd "$APP_DIR"
+  git fetch origin
+  git reset --hard origin/main
 else
-  echo "[+] Clonando repositorio..."
   git clone https://github.com/Willian12700/aoc-saphi-hub.git "$APP_DIR"
   cd "$APP_DIR"
 fi
 
-# 3. Criar script de execucao continua 24h (auto-restart)
-cat << 'EOF' > "$HOME/start_stream_hub.sh"
-#!/data/data/com.termux/files/usr/bin/bash
-termux-wake-lock 2>/dev/null || true
-cd "$HOME/aoc-saphi-hub"
-while true; do
-  echo "[$(date)] Iniciando Stream Hub Pro v3.0 na porta 8080..." >> "$HOME/stream_hub.log"
-  PORT=8080 TV_WILLIAN_IP=192.168.1.6 TV_MAE_IP=192.168.1.11 node server.js >> "$HOME/stream_hub.log" 2>&1
-  echo "[$(date)] Servidor encerrou, reiniciando em 3s..." >> "$HOME/stream_hub.log"
-  sleep 3
-done
+# 3. Configurar PM2 com o servidor + tunel automatico para https://ktvw.pages.dev
+cat << 'EOF' > "$APP_DIR/ecosystem.config.js"
+module.exports = {
+  apps: [
+    {
+      name: 'stream-hub-pro',
+      script: './server.js',
+      cwd: '/data/data/com.termux/files/home/aoc-saphi-hub',
+      autorestart: true,
+      max_restarts: 50,
+      restart_delay: 2000,
+      env: {
+        PORT: '8080',
+        TERMUX_VERSION: '0.118',
+        TV_WILLIAN_IP: '192.168.1.6',
+        TV_MAE_IP: '192.168.1.11'
+      }
+    },
+    {
+      name: 'stream-hub-tunnel',
+      script: './moto_tunnel_sync.js',
+      cwd: '/data/data/com.termux/files/home/aoc-saphi-hub',
+      autorestart: true,
+      max_restarts: 50,
+      restart_delay: 3000,
+      env: {
+        LOCAL_PORT: '8080',
+        CF_GATEWAY_URL: 'https://ktvw.pages.dev/_hub/register',
+        CF_HUB_SECRET: 'w1ll-motog60-k1ck-tv-2026'
+      }
+    }
+  ]
+};
 EOF
-chmod +x "$HOME/start_stream_hub.sh"
 
-# 4. Configurar auto-start no Termux:Boot (se instalado)
-mkdir -p "$HOME/.termux/boot"
-cat << 'EOF' > "$HOME/.termux/boot/start_stream_hub.sh"
-#!/data/data/com.termux/files/usr/bin/bash
-nohup "$HOME/start_stream_hub.sh" >/dev/null 2>&1 &
-EOF
-chmod +x "$HOME/.termux/boot/start_stream_hub.sh"
+if command -v pm2 >/dev/null 2>&1; then
+  pm2 delete stream-hub-pro 2>/dev/null || true
+  pm2 delete stream-hub-tunnel 2>/dev/null || true
+  pm2 start "$APP_DIR/ecosystem.config.js"
+  pm2 save
+else
+  pkill -f "node server.js" 2>/dev/null || true
+  pkill -f "moto_tunnel_sync.js" 2>/dev/null || true
+  nohup node "$APP_DIR/server.js" >> "$HOME/stream_hub.log" 2>&1 &
+  nohup node "$APP_DIR/moto_tunnel_sync.js" >> "$HOME/stream_hub_tunnel.log" 2>&1 &
+fi
 
-# 5. Encerrar instancia antiga e iniciar em segundo plano agora
-pkill -f "node server.js" 2>/dev/null || true
-nohup "$HOME/start_stream_hub.sh" >/dev/null 2>&1 &
-sleep 2
-
-IP=$(ip -4 addr show wlan0 2>/dev/null | grep -oE 'inet [0-9.]+' | awk '{print $2}' | head -n1)
+sleep 5
 echo ""
 echo "============================================================"
-echo "  [OK] STREAM HUB PRO v3.0 RODANDO 24H NO MOTO G60!"
-echo "  Painel Visual:  http://${IP:-192.168.1.11}:8080/painel"
-echo "  Health Check:   http://${IP:-192.168.1.11}:8080/api/health"
-echo "  Jarvis Notify:  POST http://${IP:-192.168.1.11}:8080/api/jarvis/notify"
-echo "  Jarvis TV Key:  POST http://${IP:-192.168.1.11}:8080/api/tv/key"
-echo "  Logs:           tail -f ~/stream_hub.log"
+echo "  [OK] KICK STREAM TV PRO RODANDO 24H NO MOTO G60!"
+echo "  URL CURTA PRA TV DA SALA:  https://ktvw.pages.dev"
+echo "  Status da Ponte:           https://ktvw.pages.dev/_hub/status"
 echo "============================================================"
-curl -s "http://127.0.0.1:8080/api/health" || true
+curl -s https://ktvw.pages.dev/_hub/status
 echo ""
