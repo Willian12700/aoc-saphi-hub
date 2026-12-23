@@ -61,6 +61,8 @@ function startTunnel() {
   console.log(`[TUNNEL-SYNC] Starting ${cloudflaredBin} -> http://127.0.0.1:${LOCAL_PORT}`);
   const proc = spawn(cloudflaredBin, [
     'tunnel',
+    '--config', '/dev/null',
+    '--protocol', 'http2',
     '--url', `http://127.0.0.1:${LOCAL_PORT}`,
     '--no-autoupdate'
   ], { stdio: ['ignore', 'pipe', 'pipe'] });
