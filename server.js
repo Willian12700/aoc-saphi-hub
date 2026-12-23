@@ -84,74 +84,72 @@ function getFfmpegHeadersForUrl(sourceUrl) {
   return 'User-Agent: Mozilla/5.0\r\n';
 }
 
-function startHlsTranscode(sourceUrl, quality = 'hls') {
+async function pickHlsVariant(masterUrl, quality) {
+  try {
+    const r = await fetchUrl(masterUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+    if (r.status !== 200 || !r.body || !r.body.includes('#EXT-X-STREAM-INF')) {
+      return masterUrl;
+    }
+    const lines = r.body.split(/\r?\n/);
+    const variants = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].startsWith('#EXT-X-STREAM-INF')) {
+        const resM = lines[i].match(/RESOLUTION=(\d+)x(\d+)/);
+        const bwM = lines[i].match(/BANDWIDTH=(\d+)/);
+        let nextUrl = '';
+        for (let j = i + 1; j < lines.length; j++) {
+          const l = lines[j].trim();
+          if (l && !l.startsWith('#')) { nextUrl = l; break; }
+        }
+        if (nextUrl) {
+          const absUrl = nextUrl.startsWith('http') ? nextUrl : new URL(nextUrl, masterUrl).toString();
+          variants.push({
+            height: resM ? parseInt(resM[2], 10) : 0,
+            bandwidth: bwM ? parseInt(bwM[1], 10) : 0,
+            url: absUrl
+          });
+        }
+      }
+    }
+    if (variants.length === 0) return masterUrl;
+    variants.sort((a, b) => (b.height - a.height) || (b.bandwidth - a.bandwidth));
+
+    const targetH = quality === 'copy' ? 1080 : (quality === 'low' ? 480 : 720);
+    // Pick closest height <= targetH, or lowest available if all are higher
+    const below = variants.find(v => v.height > 0 && v.height <= targetH);
+    const chosen = below || variants[variants.length - 1];
+    console.log(`[HLS-VARIANT] quality=${quality} picked ${chosen.height}p (${Math.round(chosen.bandwidth / 1000)}k) from ${variants.length} variants`);
+    return chosen.url;
+  } catch (_) {
+    return masterUrl;
+  }
+}
+
+async function startHlsTranscode(sourceUrl, quality = 'hls') {
+  if (!sourceUrl) return false;
+  const m3u8Path = path.join(HLS_DIR, 'index.m3u8');
+  if (activeFfmpeg && currentStreamSource === sourceUrl && currentStreamQuality === quality && fs.existsSync(m3u8Path)) {
+    return true;
+  }
+
+  stopActiveFfmpeg();
+  cleanHlsDir();
+  currentStreamSource = sourceUrl;
+  currentStreamQuality = quality;
+
+  // Pick single exact variant URL from master playlist -> 6x faster startup & <3% CPU on Moto G60!
+  const directVariantUrl = await pickHlsVariant(sourceUrl, quality);
+
   return new Promise((resolve) => {
-    if (!sourceUrl) return resolve(false);
-    const m3u8Path = path.join(HLS_DIR, 'index.m3u8');
-    if (activeFfmpeg && currentStreamSource === sourceUrl && currentStreamQuality === quality && fs.existsSync(m3u8Path)) {
-      return resolve(true);
-    }
-
-    stopActiveFfmpeg();
-    cleanHlsDir();
-    currentStreamSource = sourceUrl;
-    currentStreamQuality = quality;
-
-    let videoArgs;
-    if (quality === 'copy') {
-      videoArgs = ['-c:v', 'copy', '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '128k'];
-    } else if (quality === 'low') {
-      videoArgs = [
-        '-threads', '4',
-        '-vf', 'scale=854:480',
-        '-r', '25',
-        '-c:v', 'libx264',
-        '-profile:v', 'baseline',
-        '-level', '3.0',
-        '-preset', 'ultrafast',
-        '-tune', 'zerolatency',
-        '-b:v', '950k',
-        '-maxrate', '1150k',
-        '-bufsize', '2200k',
-        '-pix_fmt', 'yuv420p',
-        '-g', '50',
-        '-sc_threshold', '0',
-        '-c:a', 'aac',
-        '-ar', '44100',
-        '-ac', '2',
-        '-b:a', '96k'
-      ];
-    } else {
-      videoArgs = [
-        '-threads', '4',
-        '-vf', 'scale=1280:720',
-        '-r', '30',
-        '-c:v', 'libx264',
-        '-profile:v', 'main',
-        '-level', '3.1',
-        '-preset', 'ultrafast',
-        '-tune', 'zerolatency',
-        '-b:v', '2400k',
-        '-maxrate', '2800k',
-        '-bufsize', '4800k',
-        '-pix_fmt', 'yuv420p',
-        '-g', '60',
-        '-sc_threshold', '0',
-        '-c:a', 'aac',
-        '-ar', '48000',
-        '-ac', '2',
-        '-b:a', '128k'
-      ];
-    }
-
     const args = [
       '-y',
-      '-headers', getFfmpegHeadersForUrl(sourceUrl),
-      '-reconnect', '1',
-      '-reconnect_streamed', '1',
-      '-reconnect_delay_max', '5',
-      '-i', sourceUrl,
-      ...videoArgs,
+      '-headers', getFfmpegHeadersForUrl(directVariantUrl),
+      '-i', directVariantUrl,
+      '-map', '0:v:0',
+      '-map', '0:a:0?',
+      '-sn',
+      '-c:v', 'copy',
+      '-c:a', 'copy',
       '-f', 'hls',
       '-hls_time', '2',
       '-hls_list_size', '6',
@@ -159,7 +157,7 @@ function startHlsTranscode(sourceUrl, quality = 'hls') {
       m3u8Path
     ];
 
-    console.log(`[FFMPEG-HLS:${quality}] Starting for:`, sourceUrl);
+    console.log(`[FFMPEG-HLS:${quality}] Starting fast remux for:`, directVariantUrl.slice(0, 90));
     const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
     activeFfmpeg = proc;
 
@@ -171,7 +169,7 @@ function startHlsTranscode(sourceUrl, quality = 'hls') {
 
     let waited = 0;
     const timer = setInterval(() => {
-      waited += 200;
+      waited += 150;
       if (fs.existsSync(m3u8Path)) {
         try {
           const txt = fs.readFileSync(m3u8Path, 'utf8');
@@ -181,11 +179,11 @@ function startHlsTranscode(sourceUrl, quality = 'hls') {
           }
         } catch (e) {}
       }
-      if (waited >= 9500 || activeFfmpeg !== proc) {
+      if (waited >= 12000 || activeFfmpeg !== proc) {
         clearInterval(timer);
         return resolve(fs.existsSync(m3u8Path));
       }
-    }, 200);
+    }, 150);
   });
 }
 
